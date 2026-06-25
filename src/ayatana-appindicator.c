@@ -67,6 +67,44 @@ static GDBusNodeInfo *m_pItemNodeInfo = NULL;
 static GDBusInterfaceInfo *m_pItemInterfaceInfo = NULL;
 static GDBusNodeInfo *m_pWatcherNodeInfo = NULL;
 static GDBusInterfaceInfo *m_pWatcherInterfaceInfo = NULL;
+static GDBusNodeInfo *m_pDbusMenuNodeInfo = NULL;
+static GDBusInterfaceInfo *m_pDbusMenuInterfaceInfo = NULL;
+
+static const gchar *m_sDbusMenuInterfaceXml =
+    "<node>"
+    "  <interface name='com.canonical.dbusmenu'>"
+    "    <property name='Version' type='u' access='read'/>"
+    "    <property name='TextDirection' type='s' access='read'/>"
+    "    <property name='Status' type='s' access='read'/>"
+    "    <property name='IconThemePath' type='as' access='read'/>"
+    "    <method name='GetLayout'>"
+    "      <arg type='i' name='parentId' direction='in'/>"
+    "      <arg type='i' name='recursionDepth' direction='in'/>"
+    "      <arg type='as' name='propertyNames' direction='in'/>"
+    "      <arg type='u' name='revision' direction='out'/>"
+    "      <arg type='(ia{sv}av)' name='layout' direction='out'/>"
+    "    </method>"
+    "    <method name='GetGroupProperties'>"
+    "      <arg type='ai' name='ids' direction='in'/>"
+    "      <arg type='as' name='propertyNames' direction='in'/>"
+    "      <arg type='a(ia{sv})' name='properties' direction='out'/>"
+    "    </method>"
+    "    <method name='Event'>"
+    "      <arg type='i' name='id' direction='in'/>"
+    "      <arg type='s' name='eventId' direction='in'/>"
+    "      <arg type='v' name='data' direction='in'/>"
+    "      <arg type='u' name='timestamp' direction='in'/>"
+    "    </method>"
+    "    <method name='AboutToShow'>"
+    "      <arg type='i' name='id' direction='in'/>"
+    "      <arg type='b' name='needUpdate' direction='out'/>"
+    "    </method>"
+    "    <signal name='LayoutUpdated'>"
+    "      <arg type='u' name='revision'/>"
+    "      <arg type='i' name='parent'/>"
+    "    </signal>"
+    "  </interface>"
+    "</node>";
 
 typedef struct _AppIndicatorPrivate
 {
@@ -100,9 +138,312 @@ typedef struct _AppIndicatorPrivate
     gchar *sTooltipIcon;
     gchar *sTooltipTitle;
     gchar *sTooltipDescription;
+    guint nDbusMenuRegistration;
+    GHashTable *pDbusMenuItemActions;
+    guint nDbusMenuRevision;
+    gchar *sDbusMenuPath;
 } AppIndicatorPrivate;
 
 G_DEFINE_TYPE_WITH_PRIVATE (AppIndicator, app_indicator, G_TYPE_OBJECT);
+
+typedef struct
+{
+    gchar *action;
+    GVariant *target;
+} DbusMenuItemAction;
+
+static void freeDbusMenuItemAction (gpointer pData)
+{
+    DbusMenuItemAction *pInfo = (DbusMenuItemAction*) pData;
+    g_free (pInfo->action);
+
+    if (pInfo->target)
+    {
+        g_variant_unref (pInfo->target);
+    }
+
+    g_free (pInfo);
+}
+
+static GVariant* buildDbusMenuNode (GMenuModel *pModel, gint nIndex, gint *pNextId, GHashTable *pItemActions, GActionGroup *pActionGroup)
+{
+    gint nId = (*pNextId)++;
+
+    GVariantBuilder cProps;
+    g_variant_builder_init (&cProps, G_VARIANT_TYPE ("a{sv}"));
+
+    gchar *sLabel = NULL;
+
+    if (g_menu_model_get_item_attribute (pModel, nIndex, "label", "s", &sLabel))
+    {
+        g_variant_builder_add (&cProps, "{sv}", "label", g_variant_new_string (sLabel));
+        g_free (sLabel);
+    }
+
+    gchar *sAction = NULL;
+    g_menu_model_get_item_attribute (pModel, nIndex, "action", "s", &sAction);
+
+    if (sAction)
+    {
+        DbusMenuItemAction *pInfo = g_new0 (DbusMenuItemAction, 1);
+
+        if (g_str_has_prefix (sAction, "indicator."))
+        {
+            pInfo->action = g_strdup (sAction + 10);
+        }
+        else
+        {
+            pInfo->action = g_strdup (sAction);
+        }
+
+        GVariant *pTarget = g_menu_model_get_item_attribute_value (pModel, nIndex, "target", NULL);
+
+        if (pTarget)
+        {
+            pInfo->target = pTarget;
+        }
+
+        gboolean bEnabled = TRUE;
+
+        if (pActionGroup)
+        {
+            bEnabled = g_action_group_get_action_enabled (pActionGroup, pInfo->action);
+
+            GVariant *pState = g_action_group_get_action_state (pActionGroup, pInfo->action);
+
+            if (pState)
+            {
+                const GVariantType *pType = g_variant_get_type (pState);
+
+                if (g_variant_type_equal (pType, G_VARIANT_TYPE_BOOLEAN))
+                {
+                    g_variant_builder_add (&cProps, "{sv}", "toggle-type", g_variant_new_string ("checkmark"));
+                    g_variant_builder_add (&cProps, "{sv}", "toggle-state", g_variant_new_int32 (g_variant_get_boolean (pState) ? 1 : 0));
+                }
+                else if (g_variant_type_equal (pType, G_VARIANT_TYPE_STRING))
+                {
+                    g_variant_builder_add (&cProps, "{sv}", "toggle-type", g_variant_new_string ("radio"));
+                    g_variant_builder_add (&cProps, "{sv}", "toggle-state", g_variant_new_int32 (1));
+                }
+
+                g_variant_unref (pState);
+            }
+        }
+
+        g_variant_builder_add (&cProps, "{sv}", "enabled", g_variant_new_boolean (bEnabled));
+
+        g_hash_table_insert (pItemActions, GINT_TO_POINTER (nId), pInfo);
+        g_free (sAction);
+    }
+    else
+    {
+        g_variant_builder_add (&cProps, "{sv}", "enabled", g_variant_new_boolean (TRUE));
+    }
+
+    GMenuModel *pSubmenu = g_menu_model_get_item_link (pModel, nIndex, "submenu");
+
+    if (pSubmenu)
+    {
+        g_variant_builder_add (&cProps, "{sv}", "children-display", g_variant_new_string ("submenu"));
+    }
+
+    GVariant *pIconAttr = g_menu_model_get_item_attribute_value (pModel, nIndex, "icon", NULL);
+
+    if (pIconAttr)
+    {
+        GIcon *pIcon = g_icon_deserialize (pIconAttr);
+
+        if (pIcon && G_IS_THEMED_ICON (pIcon))
+        {
+            const gchar *const *pNames = g_themed_icon_get_names (G_THEMED_ICON (pIcon));
+
+            if (pNames && pNames[0])
+            {
+                g_variant_builder_add (&cProps, "{sv}", "icon-name", g_variant_new_string (pNames[0]));
+            }
+        }
+
+        if (pIcon)
+        {
+            g_object_unref (pIcon);
+        }
+
+        g_variant_unref (pIconAttr);
+    }
+
+    GVariantBuilder cChildren;
+    g_variant_builder_init (&cChildren, G_VARIANT_TYPE ("av"));
+
+    if (pSubmenu)
+    {
+        gint nSubItems = g_menu_model_get_n_items (pSubmenu);
+
+        for (gint i = 0; i < nSubItems; i++)
+        {
+            GVariant *pChild = buildDbusMenuNode (pSubmenu, i, pNextId, pItemActions, pActionGroup);
+            g_variant_builder_add (&cChildren, "v", pChild);
+        }
+
+        g_object_unref (pSubmenu);
+    }
+
+    return g_variant_new ("(ia{sv}av)", nId, &cProps, &cChildren);
+}
+
+static GVariant* buildFullDbusMenuLayout (AppIndicator *self)
+{
+    AppIndicatorPrivate *pPrivate = app_indicator_get_instance_private (self);
+
+    if (pPrivate->pDbusMenuItemActions)
+    {
+        g_hash_table_remove_all (pPrivate->pDbusMenuItemActions);
+    }
+    else
+    {
+        pPrivate->pDbusMenuItemActions = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, freeDbusMenuItemAction);
+    }
+
+    gint nNextId = 1;
+
+    GVariantBuilder cRootProps;
+    g_variant_builder_init (&cRootProps, G_VARIANT_TYPE ("a{sv}"));
+
+    if (pPrivate->pMenu)
+    {
+        g_variant_builder_add (&cRootProps, "{sv}", "children-display", g_variant_new_string ("submenu"));
+    }
+
+    GVariantBuilder cChildren;
+    g_variant_builder_init (&cChildren, G_VARIANT_TYPE ("av"));
+
+    if (pPrivate->pMenu)
+    {
+        GMenuModel *pModel = G_MENU_MODEL (pPrivate->pMenu);
+        gint nItems = g_menu_model_get_n_items (pModel);
+        GActionGroup *pAG = pPrivate->pActions ? G_ACTION_GROUP (pPrivate->pActions) : NULL;
+
+        for (gint i = 0; i < nItems; i++)
+        {
+            GVariant *pChild = buildDbusMenuNode (pModel, i, &nNextId, pPrivate->pDbusMenuItemActions, pAG);
+            g_variant_builder_add (&cChildren, "v", pChild);
+        }
+    }
+
+    pPrivate->nDbusMenuRevision++;
+
+    return g_variant_new ("(ia{sv}av)", 0, &cRootProps, &cChildren);
+}
+
+static GVariant* onDbusMenuGetProperty (GDBusConnection *pConnection, const gchar *sSender, const gchar *sPath, const gchar *sInterface, const gchar *sProperty, GError **pError, gpointer pData)
+{
+    g_return_val_if_fail (APP_IS_INDICATOR (pData), NULL);
+
+    AppIndicator *self = APP_INDICATOR (pData);
+    AppIndicatorPrivate *pPrivate = app_indicator_get_instance_private (self);
+
+    if (g_strcmp0 (sProperty, "Version") == 0)
+    {
+        return g_variant_new_uint32 (3);
+    }
+
+    if (g_strcmp0 (sProperty, "TextDirection") == 0)
+    {
+        return g_variant_new_string ("ltr");
+    }
+
+    if (g_strcmp0 (sProperty, "Status") == 0)
+    {
+        return g_variant_new_string ("normal");
+    }
+
+    if (g_strcmp0 (sProperty, "IconThemePath") == 0)
+    {
+        if (pPrivate->sIconThemePath && pPrivate->sIconThemePath[0] != '\0')
+        {
+            const gchar *sPaths[2] = {pPrivate->sIconThemePath, NULL};
+            return g_variant_new_strv (sPaths, -1);
+        }
+
+        return g_variant_new_strv (NULL, 0);
+    }
+
+    g_set_error (pError, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_PROPERTY, "Unknown property '%s'", sProperty);
+    return NULL;
+}
+
+static void onDbusMenuMethodCall (GDBusConnection *pConnection, const gchar *sSender, const gchar *sPath, const gchar *sInterface, const gchar *sMethod, GVariant *pParams, GDBusMethodInvocation *pInvocation, gpointer pData)
+{
+    g_return_if_fail (APP_IS_INDICATOR (pData));
+
+    AppIndicator *self = APP_INDICATOR (pData);
+    AppIndicatorPrivate *pPrivate = app_indicator_get_instance_private (self);
+    gint nCompare = g_strcmp0 (sMethod, "GetLayout");
+
+    if (nCompare == 0)
+    {
+        GVariant *pLayout = buildFullDbusMenuLayout (self);
+        GVariant *pResult = g_variant_new ("(u@(ia{sv}av))", (guint32) pPrivate->nDbusMenuRevision, pLayout);
+        g_dbus_method_invocation_return_value (pInvocation, pResult);
+
+        return;
+    }
+
+    nCompare = g_strcmp0 (sMethod, "AboutToShow");
+
+    if (nCompare == 0)
+    {
+        buildFullDbusMenuLayout (self);
+        g_dbus_connection_emit_signal (pPrivate->pConnection, NULL, pPrivate->sDbusMenuPath, "com.canonical.dbusmenu", "LayoutUpdated", g_variant_new ("(ui)", (guint32) pPrivate->nDbusMenuRevision, (gint32) 0), NULL);
+        g_dbus_method_invocation_return_value (pInvocation, g_variant_new ("(b)", FALSE));
+
+        return;
+    }
+
+    nCompare = g_strcmp0 (sMethod, "Event");
+
+    if (nCompare == 0)
+    {
+        gint nId = 0;
+        const gchar *sEventId = NULL;
+        GVariant *pDataVar = NULL;
+        guint32 nTimestamp = 0;
+        g_variant_get (pParams, "(i&svu)", &nId, &sEventId, &pDataVar, &nTimestamp);
+
+        if (g_strcmp0 (sEventId, "clicked") == 0 && pPrivate->pDbusMenuItemActions && pPrivate->pActions)
+        {
+            DbusMenuItemAction *pActionInfo = g_hash_table_lookup (pPrivate->pDbusMenuItemActions, GINT_TO_POINTER (nId));
+
+            if (pActionInfo)
+            {
+                GAction *pAction = g_action_map_lookup_action (G_ACTION_MAP (pPrivate->pActions), pActionInfo->action);
+
+                if (pAction && g_action_get_enabled (pAction))
+                {
+                    g_action_activate (pAction, pActionInfo->target);
+                }
+            }
+        }
+
+        g_clear_pointer (&pDataVar, g_variant_unref);
+
+        g_dbus_method_invocation_return_value (pInvocation, NULL);
+
+        return;
+    }
+
+    nCompare = g_strcmp0 (sMethod, "GetGroupProperties");
+
+    if (nCompare == 0)
+    {
+        GVariantBuilder cResult;
+        g_variant_builder_init (&cResult, G_VARIANT_TYPE ("a(ia{sv})"));
+        g_dbus_method_invocation_return_value (pInvocation, g_variant_new ("(a(ia{sv}))", &cResult));
+
+        return;
+    }
+
+    g_dbus_method_invocation_return_error (pInvocation, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "Unknown method '%s' on com.canonical.dbusmenu", sMethod);
+}
 
 static guint32 generateId (const AppIndicatorCategory nCat, const gchar *sId)
 {
@@ -387,7 +728,8 @@ static GVariant* onBusGetProperty (GDBusConnection *pConnection, const gchar *sS
 
     if (nCompare == 0)
     {
-        GVariant *pValue = g_variant_new ("o", pPrivate->sPath);
+        const gchar *sMenuPath = pPrivate->sDbusMenuPath ? pPrivate->sDbusMenuPath : pPrivate->sPath;
+        GVariant *pValue = g_variant_new ("o", sMenuPath);
 
         return pValue;
     }
@@ -565,6 +907,29 @@ static void getConnectable (AppIndicator *self)
         }
     }
 
+    // Export the com.canonical.dbusmenu interface on a separate path for trays that don't support org.gtk.Menus
+    if (!pPrivate->nDbusMenuRegistration && m_pDbusMenuInterfaceInfo)
+    {
+        if (!pPrivate->sDbusMenuPath)
+        {
+            pPrivate->sDbusMenuPath = g_strdup_printf ("%s/Menu", pPrivate->sPath);
+        }
+
+        GError *pError = NULL;
+        const GDBusInterfaceVTable cDbusMenuTable = {.method_call = onDbusMenuMethodCall, .get_property = onDbusMenuGetProperty, .set_property = NULL};
+        pPrivate->nDbusMenuRegistration = g_dbus_connection_register_object (pPrivate->pConnection, pPrivate->sDbusMenuPath, m_pDbusMenuInterfaceInfo, &cDbusMenuTable, self, NULL, &pError);
+
+        if (pError)
+        {
+            g_warning ("Unable to register dbusmenu on path '%s': %s", pPrivate->sDbusMenuPath, pError->message);
+            g_error_free (pError);
+        }
+        else
+        {
+            g_dbus_connection_emit_signal (pPrivate->pConnection, NULL, pPrivate->sDbusMenuPath, "com.canonical.dbusmenu", "LayoutUpdated", g_variant_new ("(ui)", (guint32) 1, (gint32) 0), NULL);
+        }
+    }
+
     // NOTE: It's really important the order here.  We make sure to *publish* the object on the bus and *then* get the proxy.  The reason is that we want to ensure all the filters are setup before talking to the watcher and that's where the order is important.
     if (!pPrivate->pWatcherProxy)
     {
@@ -622,6 +987,14 @@ static void app_indicator_dispose (GObject *pObject)
         pPrivate->nMenuId = 0;
     }
 
+    if (pPrivate->nDbusMenuRegistration != 0)
+    {
+        g_dbus_connection_unregister_object (pPrivate->pConnection, pPrivate->nDbusMenuRegistration);
+        pPrivate->nDbusMenuRegistration = 0;
+    }
+
+    g_clear_pointer (&pPrivate->sDbusMenuPath, g_free);
+
     if (pPrivate->nActionsId)
     {
         g_dbus_connection_unexport_action_group (pPrivate->pConnection, pPrivate->nActionsId);
@@ -641,6 +1014,7 @@ static void app_indicator_dispose (GObject *pObject)
 
     g_clear_object (&pPrivate->pMenu);
     g_clear_object (&pPrivate->pActions);
+    g_clear_pointer (&pPrivate->pDbusMenuItemActions, g_hash_table_destroy);
 
     if (pPrivate->nWatcherId != 0)
     {
@@ -1512,6 +1886,28 @@ static void app_indicator_class_init (AppIndicatorClass *klass)
             g_error ("Unable to find interface '" NOTIFICATION_WATCHER_DBUS_IFACE "'");
         }
     }
+
+    if (!m_pDbusMenuNodeInfo)
+    {
+        GError *pError = NULL;
+        m_pDbusMenuNodeInfo = g_dbus_node_info_new_for_xml (m_sDbusMenuInterfaceXml, &pError);
+
+        if (pError)
+        {
+            g_warning ("Unable to parse dbusmenu interface: %s", pError->message);
+            g_error_free (pError);
+        }
+    }
+
+    if (!m_pDbusMenuInterfaceInfo && m_pDbusMenuNodeInfo)
+    {
+        m_pDbusMenuInterfaceInfo = g_dbus_node_info_lookup_interface (m_pDbusMenuNodeInfo, "com.canonical.dbusmenu");
+
+        if (!m_pDbusMenuInterfaceInfo)
+        {
+            g_warning ("Unable to find interface 'com.canonical.dbusmenu'");
+        }
+    }
 }
 
 static const gchar* getSnapPrefix ()
@@ -1651,6 +2047,10 @@ static void app_indicator_init (AppIndicator *self)
     pPrivate->sTooltipIcon = NULL;
     pPrivate->sTooltipTitle = NULL;
     pPrivate->sTooltipDescription = NULL;
+    pPrivate->nDbusMenuRegistration = 0;
+    pPrivate->pDbusMenuItemActions = NULL;
+    pPrivate->nDbusMenuRevision = 0;
+    pPrivate->sDbusMenuPath = NULL;
 
     // Start getting the session bus
     g_object_ref (self);
