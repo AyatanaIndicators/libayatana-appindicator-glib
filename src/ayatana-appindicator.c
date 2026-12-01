@@ -36,6 +36,7 @@ enum
     NEW_ICON_THEME_PATH,
     SCROLL_EVENT,
     ACTIVATE_EVENT,
+    ACTIVATION_TOKEN,
     LAST_SIGNAL
 };
 
@@ -198,6 +199,23 @@ static void onBusMethodCall (GDBusConnection *pConnection, const gchar *sSender,
              * to showing the context menu for backward compatibility. */
             g_dbus_method_invocation_return_error (pInvocation, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "No handler for Activate");
         }
+
+        return;
+    }
+
+    nCompare = g_strcmp0 (sMethod, "ProvideXdgActivationToken");
+
+    if (nCompare == 0)
+    {
+        const gchar *sToken = NULL;
+        g_variant_get (pParams, "(&s)", &sToken);
+
+        if (sToken[0] != '\0')
+        {
+            g_signal_emit (self, signals[ACTIVATION_TOKEN], 0, sToken);
+        }
+
+        g_dbus_method_invocation_return_value (pInvocation, NULL);
 
         return;
     }
@@ -1468,6 +1486,20 @@ static void app_indicator_class_init (AppIndicatorClass *klass)
      * (e.g. left-click on the tray icon).
      */
     signals[ACTIVATE_EVENT] = g_signal_new ("activate", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, G_STRUCT_OFFSET (AppIndicatorClass, activate_event), NULL, NULL, _application_service_marshal_VOID__INT_INT, G_TYPE_NONE, 2, G_TYPE_INT, G_TYPE_INT);
+
+    /**
+     * AppIndicator::activation-token:
+     * @arg0: The #AppIndicator object
+     * @arg1: The xdg-activation token
+     *
+     * Signaled when the host provides an xdg-activation token, which it does
+     * before an activation or menu event (KDE Plasma on Wayland). To let the
+     * window that this event opens or raises take focus, pass the token to the
+     * toolkit, e.g. with gtk_window_set_startup_id() in GTK 4 or
+     * gdk_wayland_display_set_startup_notification_id() in GTK 3, or to a
+     * child process in the XDG_ACTIVATION_TOKEN environment variable.
+     */
+    signals[ACTIVATION_TOKEN] = g_signal_new ("activation-token", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, g_cclosure_marshal_VOID__STRING, G_TYPE_NONE, 1, G_TYPE_STRING);
 
     if (!m_pItemNodeInfo)
     {

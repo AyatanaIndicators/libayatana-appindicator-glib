@@ -30,6 +30,11 @@
         <method name="XAyatanaSecondaryActivate">
             <arg type="u" name="timestamp" direction="in" />
         </method>
+        <!-- Called by the host before an activation or menu event, with a
+             token for the xdg-activation Wayland protocol. -->
+        <method name="ProvideXdgActivationToken">
+            <arg type="s" name="token" direction="in" />
+        </method>
         <signal name="NewIcon">
         </signal>
         <signal name="NewIconThemePath">
